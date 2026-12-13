@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import unzipper from "unzipper";
 import fetch from "node-fetch";
+import { isConfigured as osuApiConfigured, lookupBeatmapByChecksum } from "./osuApi.js";
 
 const UA = { "User-Agent": "osu-replay-renderer/0.1" };
 
@@ -18,6 +19,8 @@ const MIRRORS = {
     downloadSet: (beatmapsetId) => `https://osu.direct/api/d/${beatmapsetId}`,
   },
   catboy: {
+    lookupByHash: (hash) => `https://catboy.best/api/v2/md5/${hash}`,
+    lookupSet: (beatmapsetId) => `https://catboy.best/api/v2/s/${beatmapsetId}`,
     downloadSet: (beatmapsetId) => `https://catboy.best/d/${beatmapsetId}`,
   },
   nerinyan: {
@@ -47,16 +50,39 @@ async function tryJson(url) {
 
 const md5 = (buf) => crypto.createHash("md5").update(buf).digest("hex");
 
-/**
- * Resolve a beatmap MD5 hash (as found in a replay header) to a beatmapset id
- * and the specific difficulty's metadata, trying mirrors in order.
- */
-export async function resolveBeatmapByHash(hash) {
-  const errors = [];
+// Hash lookups return null for "this source doesn't know the hash" and throw
+// for "this source is down / broken", so the final error can tell a map no
+// one has (most likely updated after the play) from mirrors being offline.
+class NotFound extends Error {}
 
-  try {
-    const set = await tryJson(MIRRORS.osuDirect.lookupByHash(hash));
-    if (set?.SetID) {
+async function lookupJson(url) {
+  const res = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15000) });
+  if (res.status === 404) throw new NotFound("not found");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+// Normalises an osu!-API-shaped beatmap object (official API, catboy and
+// nerinyan all use this shape) into our resolve result.
+function fromApiBeatmap(source, b) {
+  if (!b?.beatmapset_id) return null;
+  return {
+    source,
+    beatmapsetId: b.beatmapset_id,
+    beatmapId: b.id,
+    version: b.version,
+    artist: b.beatmapset?.artist,
+    title: b.beatmapset?.title,
+  };
+}
+
+const HASH_LOOKUPS = [
+  {
+    name: "osu.direct",
+    async lookup(hash) {
+      const set = await lookupJson(MIRRORS.osuDirect.lookupByHash(hash));
+      // osu.direct answers a miss with HTTP 200 + {"code":404,...}.
+      if (!set?.SetID) throw new NotFound(set?.message || "not found");
       const diff = set.ChildrenBeatmaps?.find((b) => b.FileMD5 === hash);
       return {
         source: "osu.direct",
@@ -66,29 +92,81 @@ export async function resolveBeatmapByHash(hash) {
         artist: set.Artist,
         title: set.Title,
       };
+    },
+  },
+  {
+    // Authoritative, and doesn't depend on any third-party mirror being up.
+    // Only used when the coordinator has an OAuth client configured (the
+    // same one the score-URL feature needs).
+    name: "osu! API",
+    enabled: osuApiConfigured,
+    async lookup(hash) {
+      const b = await lookupBeatmapByChecksum(hash);
+      const r = fromApiBeatmap("osu! API", b);
+      if (!r) throw new NotFound("not found");
+      return r;
+    },
+  },
+  {
+    name: "catboy",
+    async lookup(hash) {
+      const r = fromApiBeatmap("catboy", await lookupJson(MIRRORS.catboy.lookupByHash(hash)));
+      if (!r) throw new NotFound("not found");
+      // catboy's md5 lookup omits the parent set's metadata; fetch it for
+      // the log/queue label, but don't fail the resolve over it.
+      if (!r.artist) {
+        try {
+          const set = await lookupJson(MIRRORS.catboy.lookupSet(r.beatmapsetId));
+          r.artist = set?.artist;
+          r.title = set?.title;
+        } catch {
+          /* label only */
+        }
+      }
+      return r;
+    },
+  },
+  {
+    name: "nerinyan",
+    async lookup(hash) {
+      const data = await lookupJson(MIRRORS.nerinyan.lookupByHash(hash));
+      const r = fromApiBeatmap("nerinyan", Array.isArray(data) ? data[0] : data);
+      if (!r) throw new NotFound("not found");
+      return r;
+    },
+  },
+];
+
+/**
+ * Resolve a beatmap MD5 hash (as found in a replay header) to a beatmapset id
+ * and the specific difficulty's metadata, trying each source in order.
+ */
+export async function resolveBeatmapByHash(hash) {
+  const notFound = [];
+  const failed = [];
+
+  for (const src of HASH_LOOKUPS) {
+    if (src.enabled && !src.enabled()) continue;
+    try {
+      const r = await src.lookup(hash);
+      r.artist ??= "Unknown artist";
+      r.title ??= "Unknown title";
+      r.version ??= "?";
+      return r;
+    } catch (err) {
+      if (err instanceof NotFound) notFound.push(src.name);
+      else failed.push(`${src.name}: ${err.message}`);
     }
-  } catch (err) {
-    errors.push(`osu.direct: ${err.message}`);
   }
 
-  try {
-    const data = await tryJson(MIRRORS.nerinyan.lookupByHash(hash));
-    const beatmap = Array.isArray(data) ? data[0] : data;
-    if (beatmap?.beatmapset_id) {
-      return {
-        source: "nerinyan",
-        beatmapsetId: beatmap.beatmapset_id,
-        beatmapId: beatmap.id,
-        version: beatmap.version,
-        artist: beatmap.beatmapset?.artist,
-        title: beatmap.beatmapset?.title,
-      };
-    }
-  } catch (err) {
-    errors.push(`nerinyan: ${err.message}`);
+  if (notFound.length) {
+    const down = failed.length ? ` (unreachable: ${failed.join("; ")})` : "";
+    throw new Error(
+      `No source knows the beatmap version this replay was played on (hash ${hash}; not found on ${notFound.join(", ")})${down}. ` +
+        `The map was most likely updated after this play, or it was never submitted.`,
+    );
   }
-
-  throw new Error(`Could not resolve beatmap for hash ${hash}: ${errors.join("; ")}`);
+  throw new Error(`Could not resolve beatmap for hash ${hash} -- every lookup source failed: ${failed.join("; ")}`);
 }
 
 /**

@@ -37,6 +37,22 @@ async function getToken() {
   return cachedToken.token;
 }
 
+/**
+ * Look a difficulty up by its .osu MD5 (as found in a replay header) via the
+ * official API. Returns null if osu! doesn't know that exact version -- it
+ * only matches a difficulty's *current* checksum, so a replay of a map that
+ * was updated after the play won't resolve here either.
+ */
+export async function lookupBeatmapByChecksum(checksum) {
+  const token = await getToken();
+  const res = await fetch(`${API_BASE}/beatmaps/lookup?checksum=${encodeURIComponent(checksum)}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`osu! API beatmap lookup failed: HTTP ${res.status}`);
+  return res.json();
+}
+
 const MODES = ["osu", "taiko", "fruits", "mania"];
 
 /**
