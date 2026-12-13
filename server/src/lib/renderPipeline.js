@@ -35,6 +35,7 @@ export async function runRenderJob(job) {
   const headerBuf = fs.readFileSync(replayPath);
   const meta = parseReplayHeader(headerBuf);
   job.data.meta = {
+    ...(job.data.meta || {}),
     playerName: meta.playerName,
     mode: meta.mode,
     modsString: meta.modsString,
@@ -48,6 +49,7 @@ export async function runRenderJob(job) {
 
   job.setStage("resolving beatmap", 8);
   const beatmapInfo = await resolveBeatmapByHash(meta.beatmapHash);
+  job.data.meta.beatmap = `${beatmapInfo.artist} - ${beatmapInfo.title} [${beatmapInfo.version}]`;
   job.log(`Resolved beatmap: ${beatmapInfo.artist} - ${beatmapInfo.title} [${beatmapInfo.version}] via ${beatmapInfo.source}`);
 
   job.setStage("downloading beatmap", 15);

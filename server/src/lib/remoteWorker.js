@@ -72,6 +72,17 @@ export function completeJob(jobId) {
   return true;
 }
 
+// Withdraw a job that's waiting for a worker but hasn't been claimed yet.
+// Once a worker has it there's no way to tell the worker to stop, so a
+// dispatched job can't be cancelled from here.
+export function cancelUndispatched(jobId) {
+  const entry = entries.get(jobId);
+  if (!entry || entry.dispatched) return false;
+  const idx = readyQueue.indexOf(jobId);
+  if (idx !== -1) readyQueue.splice(idx, 1);
+  return failJob(jobId, "Cancelled.");
+}
+
 export function failJob(jobId, message) {
   const entry = entries.get(jobId);
   if (!entry) return false;

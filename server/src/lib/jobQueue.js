@@ -7,7 +7,7 @@ export class Job extends EventEmitter {
     this.setMaxListeners(50); // multiple SSE clients can watch the same job
     this.id = id;
     this.data = data;
-    this.status = "queued"; // queued | running | done | error
+    this.status = "queued"; // queued | running | done | error | cancelled
     this.progress = 0; // 0-100, best-effort
     this.stage = "queued"; // human label for current pipeline stage
     this.eta = null; // danser's reported time-remaining string (e.g. "21s"), null when unknown
@@ -56,6 +56,9 @@ export class Job extends EventEmitter {
       outputPath: this.outputPath ? true : false,
       shareUrl: this.shareUrl,
       meta: this.data.meta ?? null,
+      // Original upload filename (or the score URL) -- lets the queue show
+      // something meaningful before the pipeline has parsed anything.
+      name: this.data.name ?? null,
     };
   }
 }
@@ -91,6 +94,33 @@ export class JobQueue {
     return idx === -1 ? null : idx;
   }
 
+  /**
+   * Cancel a job that hasn't started rendering yet. A job still in the
+   * pending list is simply removed. A job that's already running can't be
+   * interrupted here (danser would need killing mid-render) -- but callers
+   * may pass `abortRunning`, a function that tries to abort it at a safe
+   * point (e.g. while it's still waiting for a remote worker) and returns
+   * true on success. Returns true if the job was cancelled.
+   */
+  cancel(id, { abortRunning } = {}) {
+    const job = this.jobs.get(id);
+    if (!job) return false;
+    const idx = this.pending.indexOf(job);
+    if (idx !== -1) {
+      this.pending.splice(idx, 1);
+      job.log("Cancelled before it started.");
+      job.setStage("cancelled");
+      job.setStatus("cancelled");
+      return true;
+    }
+    if (job.status === "running" && abortRunning) {
+      job.cancelRequested = true;
+      if (abortRunning(job)) return true;
+      job.cancelRequested = false;
+    }
+    return false;
+  }
+
   _pump() {
     while (this.active < this.concurrency && this.pending.length) {
       const job = this.pending.shift();
@@ -102,6 +132,12 @@ export class JobQueue {
           job.setStatus("done");
         })
         .catch((err) => {
+          if (job.cancelRequested) {
+            job.log("Cancelled.");
+            job.setStage("cancelled");
+            job.setStatus("cancelled");
+            return;
+          }
           job.error = err.message || String(err);
           job.log(`ERROR: ${job.error}`);
           job.setStatus("error");

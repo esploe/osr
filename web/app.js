@@ -1,7 +1,16 @@
 const state = {
   config: null,
-  replayFile: null,
-  replayMeta: null,
+  // Replays dropped but not yet submitted: { key, file, name, meta, error, reading }
+  staged: [],
+  // Live queue panel on the Render tab.
+  queue: {
+    jobs: [], // last GET /api/render
+    mine: [], // job ids submitted from this browser (persisted, loaded in wireQueuePanel)
+    watchedId: null, // job shown in the detail view below the list
+    pinned: false, // user clicked a row -> stop auto-following the running job
+    es: null,
+    timer: null,
+  },
   scoreUrlMode: false,
   skins: [],
   jobsDetail: { es: null, jobId: null },
@@ -25,6 +34,7 @@ async function init() {
   wireShareButtons();
   wireProfileButtons();
   wireJobsTab();
+  wireQueuePanel();
   wireMissAnalyzer();
   wireMissPlayer();
   wireMissZoom();
@@ -150,22 +160,45 @@ function wireReplayInput() {
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("drag");
-    if (e.dataTransfer.files[0]) handleReplayFile(e.dataTransfer.files[0]);
+    stageReplayFiles(e.dataTransfer.files);
   });
   input.addEventListener("change", () => {
-    if (input.files[0]) handleReplayFile(input.files[0]);
+    stageReplayFiles(input.files);
+    input.value = ""; // allow re-picking the same file after removing it
+  });
+
+  $("#stagedList").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-unstage]");
+    if (!btn) return;
+    state.staged = state.staged.filter((r) => r.key !== btn.dataset.unstage);
+    renderStaged();
+  });
+  $("#clearStagedBtn").addEventListener("click", () => {
+    state.staged = [];
+    renderStaged();
   });
 
   $("#scoreUrl").addEventListener("input", updateRenderButtonState);
 }
 
-async function handleReplayFile(file) {
-  state.replayFile = file;
-  const info = $("#replayInfo");
-  info.classList.remove("hidden");
-  info.textContent = "Reading replay header...";
+function stageReplayFiles(fileList) {
+  for (const file of fileList) {
+    const key = `${file.name}|${file.size}|${file.lastModified}`;
+    if (state.staged.some((r) => r.key === key)) continue; // same file dropped twice
+    const entry = { key, file, name: file.name, meta: null, error: null, reading: true };
+    if (!/\.osr$/i.test(file.name)) {
+      entry.reading = false;
+      entry.error = "not a .osr file";
+    }
+    state.staged.push(entry);
+    if (entry.reading) inspectStaged(entry);
+  }
+  renderStaged();
+}
+
+async function inspectStaged(entry) {
   try {
-    const buf = await file.arrayBuffer();
+    const buf = await entry.file.arrayBuffer();
     // Ask the server to parse the header so we share one parser implementation.
     const res = await fetch("/api/replay/inspect", {
       method: "POST",
@@ -173,16 +206,41 @@ async function handleReplayFile(file) {
       body: buf,
     });
     if (!res.ok) throw new Error(await res.text());
-    const meta = await res.json();
-    state.replayMeta = meta;
-    info.innerHTML = `<b>${escapeHtml(meta.playerName)}</b> &middot; ${meta.mode} &middot; ${meta.modsString}<br>` +
-      `beatmap hash: ${meta.beatmapHash.slice(0, 12)}&hellip;`;
+    entry.meta = await res.json();
+    if (entry.meta.modeByte !== undefined && entry.meta.modeByte !== 0) {
+      entry.error = `${entry.meta.mode} -- only osu!standard can be rendered`;
+    }
   } catch (err) {
-    info.textContent = `Couldn't read replay: ${err.message}`;
-    state.replayMeta = null;
+    entry.error = err.message;
   }
+  entry.reading = false;
+  renderStaged();
+}
+
+function renderStaged() {
+  const list = $("#stagedList");
+  const n = state.staged.length;
+  $("#stagedHeader").classList.toggle("hidden", n === 0);
+  const ok = state.staged.filter(isStagedReady).length;
+  $("#stagedCount").textContent = ok === n ? `${n} replay${n === 1 ? "" : "s"}` : `${ok} of ${n} replays ready`;
+  list.innerHTML = state.staged.map((r) => {
+    let detail;
+    if (r.reading) detail = "reading header...";
+    else if (r.error) detail = `<span class="err">${escapeHtml(r.error)}</span>`;
+    else detail = `<b>${escapeHtml(r.meta.playerName)}</b> · ${escapeHtml(r.meta.modsString)}`;
+    return `
+      <li class="staged-item${r.error ? " bad" : ""}">
+        <div class="staged-text">
+          <div class="staged-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</div>
+          <div class="staged-meta">${detail}</div>
+        </div>
+        <button class="staged-remove" type="button" title="Remove" data-unstage="${escapeHtml(r.key)}">&times;</button>
+      </li>`;
+  }).join("");
   updateRenderButtonState();
 }
+
+const isStagedReady = (r) => !r.reading && !r.error;
 
 async function loadSkins() {
   const res = await fetch("/api/skins");
@@ -441,10 +499,15 @@ function wireProfileButtons() {
 
 function updateRenderButtonState() {
   const btn = $("#renderBtn");
+  if (btn.dataset.busy) return;
   if (state.scoreUrlMode) {
     btn.disabled = !$("#scoreUrl").value.trim();
+    btn.textContent = "Render video";
   } else {
-    btn.disabled = !state.replayFile;
+    const n = state.staged.filter(isStagedReady).length;
+    const reading = state.staged.some((r) => r.reading);
+    btn.disabled = n === 0 || reading;
+    btn.textContent = reading ? "Reading replays..." : n > 1 ? `Queue ${n} renders` : "Render video";
   }
 }
 
@@ -455,62 +518,248 @@ function wireRenderButton() {
 async function startRender() {
   const btn = $("#renderBtn");
   btn.disabled = true;
-  $("#jobIdle").classList.add("hidden");
-  $("#jobActive").classList.remove("hidden");
-  $("#jobResult").classList.add("hidden");
-  $("#shareRow").classList.add("hidden");
-  resetLog($("#jobLog"));
-  $("#progressFill").style.width = "0%";
-  $("#jobStage").textContent = "submitting";
-  updateEta(null);
+  btn.dataset.busy = "1";
+  btn.textContent = "Submitting...";
 
   const fd = new FormData();
   fd.append("settings", JSON.stringify(collectSettingsValues()));
+  let submitted = [];
   if (state.scoreUrlMode) {
     fd.append("scoreUrl", $("#scoreUrl").value.trim());
   } else {
-    fd.append("replay", state.replayFile);
+    submitted = state.staged.filter(isStagedReady);
+    for (const r of submitted) fd.append("replay", r.file, r.name);
   }
 
   try {
     const res = await fetch("/api/render", { method: "POST", body: fd });
-    if (!res.ok) throw new Error(await res.text());
-    const { jobId } = await res.json();
-    watchJob(jobId);
+    const body = res.headers.get("content-type")?.includes("json") ? await res.json() : { error: await res.text() };
+    const jobs = body.jobs || (body.jobId ? [{ jobId: body.jobId }] : []);
+    for (const { jobId } of jobs) rememberMyJob(jobId);
+
+    // Drop what the server accepted; keep anything it rejected, with its reason.
+    const rejected = new Map((body.errors || []).map((e) => [e.name, e.error]));
+    state.staged = state.staged.filter((r) => !submitted.includes(r) || rejected.has(r.name));
+    for (const r of state.staged) if (rejected.has(r.name)) r.error = rejected.get(r.name);
+    if (state.scoreUrlMode && jobs.length) $("#scoreUrl").value = "";
+    if (!jobs.length) throw new Error(body.error || `HTTP ${res.status}`);
+
+    // Follow the first new job only if nothing's being watched already.
+    const current = state.queue.jobs.find((j) => j.id === state.queue.watchedId);
+    if (!state.queue.watchedId || !current || isFinalStatus(current.status)) {
+      watchJob(jobs[0].jobId, false);
+    }
+    await refreshQueue();
   } catch (err) {
-    appendLog(`Failed to start render: ${err.message}`);
-    btn.disabled = false;
+    alert(`Failed to queue render: ${err.message}`);
+  } finally {
+    delete btn.dataset.busy;
+    renderStaged();
   }
 }
 
-function watchJob(jobId) {
+// ---- Queue panel (Render tab) ----
+// Shows every queued/running job on the server plus the finished ones this
+// browser submitted. Polls while anything is active; the detail view below
+// the list follows the currently-rendering job unless the user picked one.
+
+const MY_JOBS_KEY = "osr.myJobs";
+const MY_JOBS_MAX = 100;
+const QUEUE_POLL_MS = 2000;
+const isFinalStatus = (s) => s === "done" || s === "error" || s === "cancelled";
+
+function loadMyJobs() {
+  try {
+    return JSON.parse(localStorage.getItem(MY_JOBS_KEY) || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function saveMyJobs() {
+  localStorage.setItem(MY_JOBS_KEY, JSON.stringify(state.queue.mine.slice(-MY_JOBS_MAX)));
+}
+
+function rememberMyJob(id) {
+  if (!state.queue.mine.includes(id)) state.queue.mine.push(id);
+  saveMyJobs();
+}
+
+function wireQueuePanel() {
+  state.queue.mine = loadMyJobs();
+  $("#queueList").addEventListener("click", async (e) => {
+    const cancel = e.target.closest("[data-cancel]");
+    if (cancel) {
+      e.stopPropagation();
+      cancel.disabled = true;
+      const res = await fetch(`/api/render/${cancel.dataset.cancel}`, { method: "DELETE" });
+      if (!res.ok) alert(await res.text());
+      refreshQueue();
+      return;
+    }
+    if (e.target.closest("a")) return; // download/share links
+    const row = e.target.closest(".queue-row");
+    if (row) watchJob(row.dataset.jobId, true);
+  });
+  $("#clearFinishedBtn").addEventListener("click", () => {
+    const finished = new Set(state.queue.jobs.filter((j) => isFinalStatus(j.status)).map((j) => j.id));
+    state.queue.mine = state.queue.mine.filter((id) => !finished.has(id));
+    saveMyJobs();
+    if (finished.has(state.queue.watchedId)) unwatchJob();
+    renderQueue();
+  });
+  refreshQueue();
+}
+
+async function refreshQueue() {
+  clearTimeout(state.queue.timer);
+  try {
+    const res = await fetch("/api/render");
+    if (res.ok) {
+      state.queue.jobs = await res.json();
+      // Forget ids the server no longer knows about (e.g. coordinator restarted).
+      const known = new Set(state.queue.jobs.map((j) => j.id));
+      const before = state.queue.mine.length;
+      state.queue.mine = state.queue.mine.filter((id) => known.has(id));
+      if (state.queue.mine.length !== before) saveMyJobs();
+    }
+  } catch {
+    /* transient -- try again next tick */
+  }
+  renderQueue();
+  autoFollow();
+  if (state.queue.jobs.some((j) => !isFinalStatus(j.status))) {
+    state.queue.timer = setTimeout(refreshQueue, QUEUE_POLL_MS);
+  }
+}
+
+function visibleQueueJobs() {
+  const mine = new Set(state.queue.mine);
+  const jobs = state.queue.jobs.filter((j) => !isFinalStatus(j.status) || mine.has(j.id));
+  const rank = (j) => (j.status === "running" ? 0 : j.status === "queued" ? 1 : 2);
+  return jobs.sort((a, b) => {
+    const r = rank(a) - rank(b);
+    if (r) return r;
+    if (a.status === "queued") return (a.position ?? 0) - (b.position ?? 0);
+    if (a.status === "running") return a.createdAt - b.createdAt;
+    return b.createdAt - a.createdAt; // finished: newest first
+  });
+}
+
+function renderQueue() {
+  const jobs = visibleQueueJobs();
+  $("#queueEmpty").classList.toggle("hidden", jobs.length > 0);
+  $("#clearFinishedBtn").classList.toggle("hidden", !jobs.some((j) => isFinalStatus(j.status)));
+  $("#queueList").innerHTML = jobs.map(renderQueueRowHtml).join("");
+}
+
+function jobTitle(job) {
+  const meta = job.meta || {};
+  return meta.beatmap || job.name || job.id;
+}
+
+function renderQueueRowHtml(job) {
+  const meta = job.meta || {};
+  const sub = [meta.playerName, meta.modsString].filter(Boolean).map(escapeHtml).join(" · ");
+  let right = `<span class="job-row-status ${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>`;
+  let line2 = "";
+  const waitingForWorker = job.status === "running" && /^waiting for a render worker/.test(job.stage || "");
+
+  if (job.status === "queued") {
+    right = `<span class="queue-pos">#${(job.position ?? 0) + 1} in line</span>`;
+  } else if (job.status === "running") {
+    const eta = job.eta ? ` · ~${escapeHtml(job.eta)} left${job.speed ? ` · ${escapeHtml(job.speed)}x` : ""}` : "";
+    line2 = `
+      <div class="queue-stage">${escapeHtml(job.stage || "")}${eta}</div>
+      <div class="progress-bar small"><div class="progress-fill" style="width:${Number(job.progress) || 0}%"></div></div>`;
+  } else if (job.status === "done") {
+    const links = [`<a href="/api/render/${escapeHtml(job.id)}/download" download>Download</a>`];
+    if (job.shareUrl) links.push(`<a href="${escapeHtml(job.shareUrl)}" target="_blank" rel="noopener">Share link</a>`);
+    line2 = `<div class="queue-links">${links.join("")}</div>`;
+  } else if (job.status === "error" && job.error) {
+    line2 = `<div class="queue-stage err" title="${escapeHtml(job.error)}">${escapeHtml(job.error)}</div>`;
+  }
+
+  const cancellable = job.status === "queued" || waitingForWorker;
+  const cancelBtn = cancellable
+    ? `<button class="queue-cancel" type="button" title="Cancel" data-cancel="${escapeHtml(job.id)}">&times;</button>`
+    : "";
+  const selected = job.id === state.queue.watchedId ? " selected" : "";
+  return `
+    <div class="queue-row ${escapeHtml(job.status)}${selected}" data-job-id="${escapeHtml(job.id)}">
+      <div class="queue-row-top">
+        <span class="queue-title" title="${escapeHtml(jobTitle(job))}">${escapeHtml(jobTitle(job))}</span>
+        ${right}${cancelBtn}
+      </div>
+      ${sub ? `<div class="queue-sub">${sub}</div>` : ""}
+      ${line2}
+    </div>`;
+}
+
+// Unless the user picked a job, keep the detail view on whatever is rendering.
+function autoFollow() {
+  const q = state.queue;
+  const watched = q.jobs.find((j) => j.id === q.watchedId);
+  if (q.pinned && watched) return;
+  if (watched && !isFinalStatus(watched.status)) return;
+  const next = visibleQueueJobs().find((j) => j.status === "running");
+  if (next && next.id !== q.watchedId) watchJob(next.id, false);
+}
+
+function unwatchJob() {
+  if (state.queue.es) state.queue.es.close();
+  state.queue.es = null;
+  state.queue.watchedId = null;
+  state.queue.pinned = false;
+  $("#jobActive").classList.add("hidden");
+}
+
+function watchJob(jobId, pinned) {
+  if (state.queue.es) state.queue.es.close();
+  state.queue.watchedId = jobId;
+  state.queue.pinned = pinned;
+  document.querySelectorAll("#queueList .queue-row").forEach((r) => {
+    r.classList.toggle("selected", r.dataset.jobId === jobId);
+  });
+
+  const job = state.queue.jobs.find((j) => j.id === jobId);
+  $("#jobActive").classList.remove("hidden");
+  $("#jobTitle").textContent = job ? jobTitle(job) : `Job ${jobId}`;
+  $("#jobResult").classList.add("hidden");
+  $("#shareRow").classList.add("hidden");
+  $("#resultVideo").removeAttribute("src");
+  resetLog($("#jobLog"));
+  $("#progressFill").style.width = "0%";
+  $("#jobStage").textContent = "connecting...";
+  updateEta(null);
+
   const es = new EventSource(`/api/render/${jobId}/events`);
-  es.addEventListener("log", (e) => appendLog(JSON.parse(e.data).line));
+  state.queue.es = es;
+  const mine = () => state.queue.es === es; // ignore events from a stream we've since replaced
+  es.addEventListener("log", (e) => mine() && appendLog(JSON.parse(e.data).line));
   es.addEventListener("stage", (e) => {
+    if (!mine()) return;
     const { stage, progress, eta, speed } = JSON.parse(e.data);
     $("#jobStage").textContent = stage;
     if (typeof progress === "number") $("#progressFill").style.width = `${progress}%`;
     updateEta(eta, speed);
   });
-  es.addEventListener("share", (e) => showShareLink(JSON.parse(e.data)));
+  es.addEventListener("share", (e) => mine() && showShareLink(JSON.parse(e.data)));
   es.addEventListener("status", (e) => {
+    if (!mine()) return;
     const status = JSON.parse(e.data);
+    if (status === "queued") $("#jobStage").textContent = "queued";
+    if (!isFinalStatus(status)) return;
+    es.close();
+    updateEta(null);
+    $("#jobStage").textContent = status;
     if (status === "done") {
-      es.close();
       $("#progressFill").style.width = "100%";
-      $("#jobStage").textContent = "done";
-      updateEta(null);
-      const video = $("#resultVideo");
-      const link = $("#downloadLink");
-      video.src = `/api/render/${jobId}/download`;
-      link.href = `/api/render/${jobId}/download`;
+      $("#resultVideo").src = `/api/render/${jobId}/download`;
+      $("#downloadLink").href = `/api/render/${jobId}/download`;
       $("#jobResult").classList.remove("hidden");
-      $("#renderBtn").disabled = false;
-    } else if (status === "error") {
-      es.close();
-      $("#jobStage").textContent = "error";
-      $("#renderBtn").disabled = false;
     }
+    refreshQueue();
   });
   es.onerror = () => { /* connection will retry automatically until closed above */ };
 }
@@ -703,8 +952,8 @@ function selectJob(jobId) {
       $("#jobsDetailDownload").href = `/api/render/${jobId}/download`;
       $("#jobsDetailResult").classList.remove("hidden");
       closeJobsDetail();
-    } else if (status === "error") {
-      $("#jobsDetailStage").textContent = "error";
+    } else if (status === "error" || status === "cancelled") {
+      $("#jobsDetailStage").textContent = status;
       closeJobsDetail();
     }
   });

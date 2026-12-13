@@ -33,10 +33,14 @@
 
         <div class="tab-content" data-tab-content="upload">
           <div id="dropzone" class="dropzone">
-            <p>Drag &amp; drop a .osr file here, or click to browse</p>
-            <input id="replayFile" type="file" accept=".osr" hidden />
+            <p>Drag &amp; drop .osr files here (one or many), or click to browse</p>
+            <input id="replayFile" type="file" accept=".osr" multiple hidden />
           </div>
-          <div id="replayInfo" class="replay-info hidden"></div>
+          <div id="stagedHeader" class="staged-header hidden">
+            <span id="stagedCount"></span>
+            <button id="clearStagedBtn" class="btn small" type="button">Clear</button>
+          </div>
+          <ul id="stagedList" class="staged-list"></ul>
         </div>
 
         <div class="tab-content hidden" data-tab-content="url">
@@ -77,9 +81,14 @@
       </section>
 
       <section class="panel status-panel">
-        <h2>4. Job</h2>
-        <div id="jobIdle" class="job-idle">No render started yet.</div>
+        <div class="queue-header">
+          <h2>4. Queue</h2>
+          <button id="clearFinishedBtn" class="btn small hidden" type="button">Clear finished</button>
+        </div>
+        <div id="queueEmpty" class="job-idle">Nothing queued. Drop some replays and hit render.</div>
+        <div id="queueList" class="queue-list"></div>
         <div id="jobActive" class="job-active hidden">
+          <div class="jobs-detail-title" id="jobTitle"></div>
           <div class="job-status-row">
             <div class="job-stage" id="jobStage">queued</div>
             <div class="job-eta hidden" id="jobEta"></div>
