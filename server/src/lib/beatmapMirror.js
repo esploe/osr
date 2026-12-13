@@ -163,7 +163,8 @@ export async function resolveBeatmapByHash(hash) {
     const down = failed.length ? ` (unreachable: ${failed.join("; ")})` : "";
     throw new Error(
       `No source knows the beatmap version this replay was played on (hash ${hash}; not found on ${notFound.join(", ")})${down}. ` +
-        `The map was most likely updated after this play, or it was never submitted.`,
+        `The map was most likely updated after this play, or it was never submitted. ` +
+        `To render it anyway, drop your copy of the map (its song folder, an .osz, or the .osu) in with the replay.`,
     );
   }
   throw new Error(`Could not resolve beatmap for hash ${hash} -- every lookup source failed: ${failed.join("; ")}`);
@@ -306,7 +307,7 @@ export async function ensureBeatmapsetDownloaded(beatmapsetId, songsDir, { log =
     if (fallbackDir) fs.rmSync(fallbackDir, { recursive: true, force: true });
   }
 
-  if (!cached && !anyDownloaded) {
+  if (!beatmapHash || (!cached && !anyDownloaded)) {
     throw new Error(`Failed to download beatmapset ${beatmapsetId} from any mirror: ${lastErr?.message}`);
   }
   throw new Error(

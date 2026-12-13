@@ -7,16 +7,23 @@ import { JobQueue } from "../lib/jobQueue.js";
 import { runRenderJob } from "../lib/renderPipeline.js";
 import { parseReplayHeader } from "../lib/osrParser.js";
 import { cancelUndispatched } from "../lib/remoteWorker.js";
+import { ingestBeatmapUploads, installLocalBeatmap } from "../lib/localBeatmaps.js";
 
 export const renderRouter = Router();
 
-const MAX_FILES_PER_SUBMIT = 100;
+const MAX_REPLAYS_PER_SUBMIT = 100;
+// A dropped song folder arrives as one file per file in it (storyboards can
+// have hundreds of sprites), so the beatmap field allows far more files.
+const MAX_BEATMAP_FILES_PER_SUBMIT = 5000;
 
 const upload = multer({
   dest: dirs.uploads,
+  // Keep "<group>/<path>" names intact for song-folder uploads (busboy
+  // otherwise strips everything up to the last slash).
+  preservePath: true,
   limits: {
-    fileSize: 50 * 1024 * 1024, // .osr files are tiny; 50MB is generous headroom
-    files: MAX_FILES_PER_SUBMIT,
+    fileSize: 300 * 1024 * 1024, // .osr files are tiny; .osz files with video can be big
+    files: MAX_REPLAYS_PER_SUBMIT + MAX_BEATMAP_FILES_PER_SUBMIT,
   },
 });
 
@@ -27,10 +34,11 @@ const queue = new JobQueue({
 
 // multer hands back originalname decoded as latin1; browsers send UTF-8.
 // osu! replay filenames routinely contain non-ASCII (player/song names).
-function decodeOriginalName(name) {
+function decodeName(name) {
   const decoded = Buffer.from(name, "latin1").toString("utf8");
-  return path.basename(decoded.includes("\uFFFD") ? name : decoded);
+  return (decoded.includes("\uFFFD") ? name : decoded).replace(/\\/g, "/");
 }
+const decodeOriginalName = (name) => path.basename(decodeName(name));
 
 const isFinal = (status) => status === "done" || status === "error" || status === "cancelled";
 
@@ -41,16 +49,31 @@ function jobSummary(job) {
 // One request can carry any number of .osr files (field: replay, repeated)
 // -- each becomes its own job, all with the same settings, queued in the
 // order they were sent. A scoreUrl submit still makes a single job.
-renderRouter.post("/", upload.array("replay", MAX_FILES_PER_SUBMIT), (req, res) => {
+//
+// Optional `beatmap` files (.osz / .zip / .osu, or every file of a song
+// folder named "<group>/<path>") supply maps that aren't available online in
+// the exact version a replay was played on. Each replay whose beatmap hash
+// matches one of them renders against that copy -- see lib/localBeatmaps.js.
+const submitFields = upload.fields([
+  { name: "replay", maxCount: MAX_REPLAYS_PER_SUBMIT },
+  { name: "beatmap", maxCount: MAX_BEATMAP_FILES_PER_SUBMIT },
+]);
+
+renderRouter.post("/", submitFields, async (req, res, next) => {
   const { scoreUrl, settings } = req.body;
-  const files = req.files || [];
+  const files = req.files?.replay || [];
+  const beatmapFiles = (req.files?.beatmap || []).map((f) => ({ ...f, relPath: decodeName(f.originalname) }));
   if (!files.length && !scoreUrl) {
+    for (const f of beatmapFiles) fs.rmSync(f.path, { force: true });
     return res.status(400).send("Provide either replay file(s) (field: replay) or a scoreUrl.");
   }
 
   const jobs = [];
   const errors = [];
+  const warnings = [];
 
+  // Parse every replay first so uploaded beatmaps can be matched to them.
+  const replays = [];
   files.forEach((file, i) => {
     const name = decodeOriginalName(file.originalname);
     let meta;
@@ -71,6 +94,39 @@ renderRouter.post("/", upload.array("replay", MAX_FILES_PER_SUBMIT), (req, res) 
     }
     const replayPath = path.join(dirs.uploads, `${Date.now()}_${i}_${name}`);
     fs.renameSync(file.path, replayPath);
+    replays.push({ name, meta, replayPath });
+  });
+
+  const localByHash = new Map(); // beatmap hash -> installed songs/ folder name
+  if (beatmapFiles.length) {
+    let ingest;
+    try {
+      ingest = await ingestBeatmapUploads(beatmapFiles);
+    } catch (err) {
+      for (const f of beatmapFiles) fs.rmSync(f.path, { force: true });
+      return next(err);
+    }
+    try {
+      errors.push(...ingest.errors);
+      for (const r of replays) {
+        const hash = r.meta.beatmapHash;
+        const entry = ingest.index.get(hash);
+        if (entry && !localByHash.has(hash)) localByHash.set(hash, installLocalBeatmap(entry, hash));
+      }
+      for (const up of ingest.uploads) {
+        if (up.hashes.length && !up.hashes.some((h) => localByHash.has(h))) {
+          warnings.push({
+            name: up.name,
+            warning: "didn't match any of the replays (a different version of the map?) -- not used",
+          });
+        }
+      }
+    } finally {
+      ingest.cleanup();
+    }
+  }
+
+  for (const { name, meta, replayPath } of replays) {
     const job = queue.create({
       replayPath,
       rawSettings: settings,
@@ -82,9 +138,10 @@ renderRouter.post("/", upload.array("replay", MAX_FILES_PER_SUBMIT), (req, res) 
         beatmapHash: meta.beatmapHash,
       },
     });
-    job.log(`Job ${job.id} queued (${name}).`);
-    jobs.push({ jobId: job.id, name });
-  });
+    const local = localByHash.get(meta.beatmapHash);
+    job.log(`Job ${job.id} queued (${name}).${local ? " Using the uploaded beatmap." : ""}`);
+    jobs.push({ jobId: job.id, name, uploadedBeatmap: Boolean(local) });
+  }
 
   if (scoreUrl) {
     const job = queue.create({ scoreUrl, rawSettings: settings, name: scoreUrl });
@@ -93,10 +150,10 @@ renderRouter.post("/", upload.array("replay", MAX_FILES_PER_SUBMIT), (req, res) 
   }
 
   if (!jobs.length) {
-    return res.status(400).json({ jobs, errors, error: "None of the uploaded files could be queued." });
+    return res.status(400).json({ jobs, errors, warnings, error: "None of the uploaded files could be queued." });
   }
   // `jobId` kept for older clients that only ever submitted one replay.
-  res.json({ jobId: jobs[0].jobId, jobs, errors });
+  res.json({ jobId: jobs[0].jobId, jobs, errors, warnings });
 });
 
 renderRouter.get("/", (req, res) => {

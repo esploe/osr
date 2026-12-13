@@ -1,6 +1,9 @@
 const state = {
   config: null,
-  // Replays dropped but not yet submitted: { key, file, name, meta, error, reading }
+  // Files dropped but not yet submitted. Replays:
+  //   { kind: "replay", key, file, name, meta, error, reading }
+  // Beatmaps (.osz/.zip/.osu, or a whole song folder):
+  //   { kind: "beatmap", key, name, files: [{ file, rel }], size, error }
   staged: [],
   // Live queue panel on the Render tab.
   queue: {
@@ -154,17 +157,30 @@ function wireTabs() {
 function wireReplayInput() {
   const dz = $("#dropzone");
   const input = $("#replayFile");
+  const folderInput = $("#beatmapFolderInput");
   dz.addEventListener("click", () => input.click());
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag"); });
   dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
-  dz.addEventListener("drop", (e) => {
+  dz.addEventListener("drop", async (e) => {
     e.preventDefault();
     dz.classList.remove("drag");
-    stageReplayFiles(e.dataTransfer.files);
+    stageDropped(await collectDropped(e.dataTransfer));
   });
   input.addEventListener("change", () => {
-    stageReplayFiles(input.files);
+    stageDropped({ files: [...input.files], folders: [] });
     input.value = ""; // allow re-picking the same file after removing it
+  });
+  folderInput.addEventListener("change", () => {
+    // webkitRelativePath is "<folder>/<path inside>" for every picked file.
+    const files = [...folderInput.files];
+    if (files.length) {
+      const name = files[0].webkitRelativePath.split("/")[0];
+      stageDropped({
+        files: [],
+        folders: [{ name, files: files.map((f) => ({ file: f, rel: f.webkitRelativePath.split("/").slice(1).join("/") })) }],
+      });
+    }
+    folderInput.value = "";
   });
 
   $("#stagedList").addEventListener("click", (e) => {
@@ -181,17 +197,80 @@ function wireReplayInput() {
   $("#scoreUrl").addEventListener("input", updateRenderButtonState);
 }
 
-function stageReplayFiles(fileList) {
-  for (const file of fileList) {
+// Song folders carry video backgrounds that can be hundreds of MB; danser
+// doesn't need them to render (and the public domain's proxy caps uploads at
+// 100MB), so they're left out of folder uploads.
+const VIDEO_EXT = /\.(mp4|avi|flv|mkv|webm|wmv|m4v|mov|mpg|mpeg)$/i;
+
+// Dropped items can be directories (a song folder dragged out of osu!'s
+// Songs dir). dataTransfer.files lists those as empty entries, so walk the
+// FileSystemEntry tree instead. Must grab every entry synchronously -- the
+// DataTransfer is emptied once the drop handler yields.
+async function collectDropped(dt) {
+  const entries = [...(dt.items || [])].map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return { files: [...dt.files], folders: [] };
+  const files = [];
+  const folders = [];
+  for (const entry of entries) {
+    if (entry.isFile) files.push(await entryFile(entry));
+    else if (entry.isDirectory) folders.push({ name: entry.name, files: await walkDir(entry, "") });
+  }
+  return { files, folders };
+}
+
+const entryFile = (entry) => new Promise((resolve, reject) => entry.file(resolve, reject));
+
+async function walkDir(dirEntry, prefix) {
+  const out = [];
+  const reader = dirEntry.createReader();
+  // readEntries returns results in batches (100 in Chromium) until empty.
+  for (;;) {
+    const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    if (!batch.length) break;
+    for (const e of batch) {
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.isFile) out.push({ file: await entryFile(e), rel });
+      else if (e.isDirectory) out.push(...(await walkDir(e, rel)));
+    }
+  }
+  return out;
+}
+
+function stageDropped({ files, folders }) {
+  for (const file of files) {
     const key = `${file.name}|${file.size}|${file.lastModified}`;
     if (state.staged.some((r) => r.key === key)) continue; // same file dropped twice
-    const entry = { key, file, name: file.name, meta: null, error: null, reading: true };
-    if (!/\.osr$/i.test(file.name)) {
-      entry.reading = false;
-      entry.error = "not a .osr file";
+    if (/\.osr$/i.test(file.name)) {
+      const entry = { kind: "replay", key, file, name: file.name, meta: null, error: null, reading: true };
+      state.staged.push(entry);
+      inspectStaged(entry);
+    } else if (/\.(osz|osu|zip)$/i.test(file.name)) {
+      state.staged.push({ kind: "beatmap", key, name: file.name, files: [{ file, rel: null }], size: file.size, error: null });
+    } else {
+      state.staged.push({ kind: "replay", key, file, name: file.name, meta: null, reading: false, error: "not a replay or beatmap" });
     }
-    state.staged.push(entry);
-    if (entry.reading) inspectStaged(entry);
+  }
+  for (const folder of folders) {
+    const kept = folder.files.filter((f) => !VIDEO_EXT.test(f.rel));
+    const key = `dir|${folder.name}|${folder.files.length}`;
+    if (state.staged.some((r) => r.key === key)) continue;
+    // A dropped folder full of replays (not a song folder) is staged as replays.
+    if (!kept.some((f) => /\.osu$/i.test(f.rel))) {
+      const replays = kept.filter((f) => /\.osr$/i.test(f.rel)).map((f) => f.file);
+      if (replays.length) {
+        stageDropped({ files: replays, folders: [] });
+        continue;
+      }
+    }
+    state.staged.push({
+      kind: "beatmap",
+      key,
+      name: `${folder.name}/`,
+      files: kept,
+      size: kept.reduce((n, f) => n + f.file.size, 0),
+      skipped: folder.files.length - kept.length,
+      error: kept.some((f) => /\.osu$/i.test(f.rel)) ? null : "no .osu files in this folder",
+    });
   }
   renderStaged();
 }
@@ -217,19 +296,33 @@ async function inspectStaged(entry) {
   renderStaged();
 }
 
+function formatSize(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 function renderStaged() {
   const list = $("#stagedList");
   const n = state.staged.length;
   $("#stagedHeader").classList.toggle("hidden", n === 0);
-  const ok = state.staged.filter(isStagedReady).length;
-  $("#stagedCount").textContent = ok === n ? `${n} replay${n === 1 ? "" : "s"}` : `${ok} of ${n} replays ready`;
+  const replays = state.staged.filter((r) => r.kind === "replay");
+  const maps = state.staged.filter((r) => r.kind === "beatmap" && !r.error);
+  const ok = replays.filter(isStagedReady).length;
+  const parts = [ok === replays.length ? `${ok} replay${ok === 1 ? "" : "s"}` : `${ok} of ${replays.length} replays ready`];
+  if (maps.length) parts.push(`${maps.length} beatmap${maps.length === 1 ? "" : "s"}`);
+  $("#stagedCount").textContent = parts.join(" + ");
   list.innerHTML = state.staged.map((r) => {
     let detail;
-    if (r.reading) detail = "reading header...";
+    if (r.kind === "beatmap") {
+      const count = r.files.length > 1 ? `${r.files.length} files · ` : "";
+      const skipped = r.skipped ? ` · ${r.skipped} video file${r.skipped === 1 ? "" : "s"} left out` : "";
+      detail = r.error
+        ? `<span class="err">${escapeHtml(r.error)}</span>`
+        : `<span class="tag">beatmap</span> ${count}${formatSize(r.size)}${skipped} · used if it matches a replay`;
+    } else if (r.reading) detail = "reading header...";
     else if (r.error) detail = `<span class="err">${escapeHtml(r.error)}</span>`;
     else detail = `<b>${escapeHtml(r.meta.playerName)}</b> · ${escapeHtml(r.meta.modsString)}`;
     return `
-      <li class="staged-item${r.error ? " bad" : ""}">
+      <li class="staged-item${r.error ? " bad" : ""}${r.kind === "beatmap" ? " map" : ""}">
         <div class="staged-text">
           <div class="staged-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</div>
           <div class="staged-meta">${detail}</div>
@@ -240,7 +333,14 @@ function renderStaged() {
   updateRenderButtonState();
 }
 
-const isStagedReady = (r) => !r.reading && !r.error;
+function showSubmitNotices(items) {
+  const el = $("#submitNotices");
+  el.innerHTML = items.map(({ name, text, level }) =>
+    `<li class="${level}"><b>${escapeHtml(name)}</b>: ${escapeHtml(text)}</li>`).join("");
+  el.classList.toggle("hidden", items.length === 0);
+}
+
+const isStagedReady = (r) => r.kind === "replay" && !r.reading && !r.error;
 
 async function loadSkins() {
   const res = await fetch("/api/skins");
@@ -524,12 +624,20 @@ async function startRender() {
   const fd = new FormData();
   fd.append("settings", JSON.stringify(collectSettingsValues()));
   let submitted = [];
+  let maps = [];
   if (state.scoreUrlMode) {
     fd.append("scoreUrl", $("#scoreUrl").value.trim());
   } else {
     submitted = state.staged.filter(isStagedReady);
     for (const r of submitted) fd.append("replay", r.file, r.name);
+    // A folder's files are sent as "<n>/<path inside the folder>" so the
+    // server can put the folder back together (n keeps two folders apart).
+    maps = state.staged.filter((r) => r.kind === "beatmap" && !r.error);
+    maps.forEach((m, n) => {
+      for (const { file, rel } of m.files) fd.append("beatmap", file, rel === null ? m.name : `${n}/${rel}`);
+    });
   }
+  showSubmitNotices([]);
 
   try {
     const res = await fetch("/api/render", { method: "POST", body: fd });
@@ -537,10 +645,18 @@ async function startRender() {
     const jobs = body.jobs || (body.jobId ? [{ jobId: body.jobId }] : []);
     for (const { jobId } of jobs) rememberMyJob(jobId);
 
-    // Drop what the server accepted; keep anything it rejected, with its reason.
+    // Drop what the server accepted; keep replays it rejected, with the reason.
+    // Beatmaps are one-shot: the server keeps the ones that matched a replay,
+    // and the notices below say which didn't.
     const rejected = new Map((body.errors || []).map((e) => [e.name, e.error]));
-    state.staged = state.staged.filter((r) => !submitted.includes(r) || rejected.has(r.name));
+    state.staged = state.staged.filter((r) => (!submitted.includes(r) || rejected.has(r.name)) && !maps.includes(r));
     for (const r of state.staged) if (rejected.has(r.name)) r.error = rejected.get(r.name);
+    const mapNames = new Set(maps.map((m) => m.name));
+    showSubmitNotices([
+      ...(body.errors || []).filter((e) => mapNames.has(e.name)).map((e) => ({ name: e.name, text: e.error, level: "err" })),
+      ...(body.warnings || []).map((w) => ({ name: w.name, text: w.warning, level: "warn" })),
+      ...jobs.filter((j) => j.uploadedBeatmap).map((j) => ({ name: j.name, text: "using your uploaded beatmap", level: "ok" })),
+    ]);
     if (state.scoreUrlMode && jobs.length) $("#scoreUrl").value = "";
     if (!jobs.length) throw new Error(body.error || `HTTP ${res.status}`);
 

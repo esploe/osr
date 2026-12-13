@@ -34,13 +34,19 @@
         <div class="tab-content" data-tab-content="upload">
           <div id="dropzone" class="dropzone">
             <p>Drag &amp; drop .osr files here (one or many), or click to browse</p>
-            <input id="replayFile" type="file" accept=".osr" multiple hidden />
+            <p class="dropzone-sub">Map not found online? Drop its song folder, .osz or .osu in too.</p>
+            <input id="replayFile" type="file" accept=".osr,.osz,.osu,.zip" multiple hidden />
+          </div>
+          <div class="dropzone-extra">
+            <label class="link-btn" for="beatmapFolderInput">Add a song folder...</label>
+            <input id="beatmapFolderInput" type="file" webkitdirectory hidden />
           </div>
           <div id="stagedHeader" class="staged-header hidden">
             <span id="stagedCount"></span>
             <button id="clearStagedBtn" class="btn small" type="button">Clear</button>
           </div>
           <ul id="stagedList" class="staged-list"></ul>
+          <ul id="submitNotices" class="submit-notices hidden"></ul>
         </div>
 
         <div class="tab-content hidden" data-tab-content="url">

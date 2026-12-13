@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseReplayHeader, modsToString } from "./osrParser.js";
-import { resolveBeatmapByHash, ensureBeatmapsetDownloaded } from "./beatmapMirror.js";
+import { resolveBeatmapByHash, ensureBeatmapsetDownloaded, setHasHash } from "./beatmapMirror.js";
+import { LOCAL_PREFIX, prepareLocalBeatmap } from "./localBeatmaps.js";
 import { parseScoreUrl, downloadReplayForScore } from "./osuApi.js";
 import { validateAndMerge } from "./settingsSchema.js";
 import { renderReplayToVideo } from "./danser.js";
@@ -47,17 +48,30 @@ export async function runRenderJob(job) {
     throw new Error(`danser only supports osu!standard replays -- this one is ${meta.mode}.`);
   }
 
-  job.setStage("resolving beatmap", 8);
-  const beatmapInfo = await resolveBeatmapByHash(meta.beatmapHash);
-  job.data.meta.beatmap = `${beatmapInfo.artist} - ${beatmapInfo.title} [${beatmapInfo.version}]`;
-  job.log(`Resolved beatmap: ${beatmapInfo.artist} - ${beatmapInfo.title} [${beatmapInfo.version}] via ${beatmapInfo.source}`);
+  // A map uploaded with this (or an earlier) replay lives in
+  // songs/local-<hash>/ and wins over the mirrors: it's exactly the version
+  // the replay was played on, which the mirrors may not have at all.
+  let beatmapInfo;
+  const localSetId = `${LOCAL_PREFIX}${meta.beatmapHash}`;
+  if (setHasHash(path.join(dirs.songs, localSetId), meta.beatmapHash)) {
+    job.setStage("preparing uploaded beatmap", 8);
+    const info = await prepareLocalBeatmap(localSetId, meta.beatmapHash, { log: (l) => job.log(l) });
+    beatmapInfo = { ...info, beatmapsetId: localSetId, source: "uploaded beatmap" };
+    job.data.meta.beatmap = `${info.artist} - ${info.title} [${info.version}]`;
+    job.log(`Using uploaded beatmap: ${job.data.meta.beatmap}`);
+  } else {
+    job.setStage("resolving beatmap", 8);
+    beatmapInfo = await resolveBeatmapByHash(meta.beatmapHash);
+    job.data.meta.beatmap = `${beatmapInfo.artist} - ${beatmapInfo.title} [${beatmapInfo.version}]`;
+    job.log(`Resolved beatmap: ${beatmapInfo.artist} - ${beatmapInfo.title} [${beatmapInfo.version}] via ${beatmapInfo.source}`);
 
-  job.setStage("downloading beatmap", 15);
-  await ensureBeatmapsetDownloaded(beatmapInfo.beatmapsetId, dirs.songs, {
-    log: (l) => job.log(l),
-    beatmapHash: meta.beatmapHash,
-    beatmapId: beatmapInfo.beatmapId,
-  });
+    job.setStage("downloading beatmap", 15);
+    await ensureBeatmapsetDownloaded(beatmapInfo.beatmapsetId, dirs.songs, {
+      log: (l) => job.log(l),
+      beatmapHash: meta.beatmapHash,
+      beatmapId: beatmapInfo.beatmapId,
+    });
+  }
 
   const settings = validateAndMerge(JSON.parse(rawSettings || "{}"));
   const outputPath = path.join(dirs.output, `${job.id}.${settings.container}`);

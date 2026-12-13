@@ -884,3 +884,26 @@ input[type="checkbox"]:focus-visible {
 .queue-row .job-row-status.error { color: var(--err); border-color: var(--err); }
 .queue-row .job-row-status.cancelled,
 .job-row .job-row-status.cancelled { color: var(--text-faint); }
+
+/* ---- Beatmap uploads alongside replays ---- */
+.dropzone-sub { font-size: 11.5px; color: var(--text-faint); margin-top: 4px; }
+.dropzone-extra { margin-top: 6px; text-align: right; }
+.link-btn { font-size: 11.5px; color: var(--accent-2); cursor: pointer; }
+.link-btn:hover { text-decoration: underline; }
+.staged-meta .tag {
+  display: inline-block;
+  padding: 0 6px;
+  margin-right: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-dim);
+  color: var(--accent-2);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.submit-notices { list-style: none; margin: 8px 0 0; padding: 0; font-size: 11.5px; display: flex; flex-direction: column; gap: 3px; }
+.submit-notices li { padding: 5px 8px; border-radius: 6px; background: var(--bg-elevated); color: var(--text-dim); }
+.submit-notices li.ok { border-left: 3px solid var(--ok); }
+.submit-notices li.warn { border-left: 3px solid #f5c26b; }
+.submit-notices li.err { border-left: 3px solid var(--err); }
+.submit-notices b { color: var(--text); font-weight: 600; }
